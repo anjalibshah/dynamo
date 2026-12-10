@@ -319,3 +319,119 @@ async def test_cancelled_while_held_leaves_no_queue_entry():
     # The protected slot is still handed off normally afterwards.
     await gate.after_request("t1", protected=True, request_id="a#0")
     assert gate._tasks["t1"].protected is None and not gate._tasks["t1"].inflight
+
+
+# ---------------------------------------------------------------- taskcap mode
+
+
+def make_taskcap(cap: int = 1, idle: float = 0.05, **kw) -> AgenticTaperGate:
+    gate, _ = make_gate("taskcap", task_cap=cap, task_idle_seconds=idle, **kw)
+    gate.start()
+    return gate
+
+
+async def finish(gate: AgenticTaperGate, task_id: str, key: str) -> None:
+    await gate.after_request(task_id, protected=False, request_id=key)
+
+
+@pytest.mark.asyncio
+async def test_taskcap_queues_a_new_task_until_an_active_one_goes_idle():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    held = await pending(gate.before_request("b", "b#1", is_trunk=True))
+    assert not held.done()
+    await finish(gate, "a", "a#0")
+    d = await asyncio.wait_for(held, 1.0)
+    assert d.was_deferred and d.waited_seconds >= 0.05
+    assert gate.stats["reaped"] == 1
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_never_holds_a_request_of_an_active_task():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    await pending(gate.before_request("b", "b#1", is_trunk=True))  # cap is full
+    d = await gate.before_request("a", "sub#2", is_trunk=False)
+    assert not d.was_deferred
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_interactive_requests_bypass_the_cap_and_do_not_count():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    d = await gate.before_request("victim-1", "victim-1#1", is_trunk=True, is_interactive=True)
+    assert not d.was_deferred
+    assert (await gate.metrics_snapshot())["gauges"]["active_tasks"] == 1
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_releases_queued_tasks_in_arrival_order():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    b = await pending(gate.before_request("b", "b#1", is_trunk=True))
+    c = await pending(gate.before_request("c", "c#2", is_trunk=True))
+    await finish(gate, "a", "a#0")
+    await asyncio.wait_for(b, 1.0)
+    await asyncio.sleep(0.1)
+    assert not c.done()  # b is active (in flight), so c still waits
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_does_not_reap_a_task_with_a_request_in_flight():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    b = await pending(gate.before_request("b", "b#1", is_trunk=True))
+    await asyncio.sleep(0.2)  # well past the idle timeout, but a#0 never finished
+    assert not b.done() and gate.stats["reaped"] == 0
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_readmits_a_reaped_task_immediately_even_over_the_cap():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    await finish(gate, "a", "a#0")
+    await asyncio.sleep(0.1)  # a reaped
+    await gate.before_request("b", "b#1", is_trunk=True)  # b takes the slot
+    d = await gate.before_request("a", "a#2", is_trunk=True)  # a's next turn after a long tool call
+    assert not d.was_deferred and gate.stats["reactivated"] == 1
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_forced_admit_activates_the_task_and_releases_its_other_requests():
+    gate = make_taskcap(cap=1, max_hold_seconds=0.1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    first = await pending(gate.before_request("b", "b#1", is_trunk=True))
+    second = await pending(gate.before_request("b", "sub#2", is_trunk=False))
+    await asyncio.wait_for(asyncio.gather(first, second), 1.0)
+    assert gate.stats["task_forced"] == 1
+    assert (await gate.metrics_snapshot())["gauges"]["queued_tasks"] == 0
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_cancelled_queued_task_does_not_block_the_queue():
+    gate = make_taskcap(cap=1)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    b = await pending(gate.before_request("b", "b#1", is_trunk=True))
+    c = await pending(gate.before_request("c", "c#2", is_trunk=True))
+    b.cancel()
+    await asyncio.sleep(0.01)
+    await finish(gate, "a", "a#0")
+    d = await asyncio.wait_for(c, 1.0)
+    assert d.was_deferred
+    await gate.stop()
+
+
+@pytest.mark.asyncio
+async def test_taskcap_shadow_mode_counts_but_never_holds():
+    gate = make_taskcap(cap=1, shadow_mode=True)
+    await gate.before_request("a", "a#0", is_trunk=True)
+    d = await gate.before_request("b", "b#1", is_trunk=True)
+    assert not d.was_deferred and gate.stats["shadow_would_defer"] == 1
+    await gate.stop()

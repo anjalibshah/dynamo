@@ -24,6 +24,9 @@
 #   cap2    at most 2 in-flight requests per task
 #   taper   one protected request per task + slack admission (needs PRED_COEFFS)
 #   shadow  taper decisions counted but never applied (pilot)
+# or a task-level admission arm (TASK_ADMISSION_PREREG.md, NEXT_STEPS 7.3w):
+#   tc<C>   taskcap: at most C active tasks, new tasks queue FIFO (needs TC_IDLE)
+#   tcs<C>  tc<C> decisions counted but never applied (pilot)
 # or an engine-level arm (ENGINE_AB_RUNBOOK.md):
 #   prio    stock, plus vLLM --scheduling-policy priority (Dynamo's existing
 #           priority feature; needs VICTIM_PRIORITY)
@@ -74,6 +77,10 @@ CTX_BUDGET="${CTX_BUDGET:-300000}"
 # Step-time model "a,b,c" (ms; T = a + b*n + c*L) for the taper/shadow arms,
 # from fit_step_model.py on the calibration runs.
 PRED_COEFFS="${PRED_COEFFS:-}"
+# taskcap arms: idle seconds after which a task stops counting as active (fixed
+# from stock traces before any tc run, task_gaps.py) and the forced-admit bound.
+TC_IDLE="${TC_IDLE:-}"
+TC_MAX_HOLD="${TC_MAX_HOLD:-900}"
 VICTIM_PRIORITY="${VICTIM_PRIORITY:-}"
 PRIORITY_MIN="${PRIORITY_MIN:-1}"
 MOUNT_VLLM="${MOUNT_VLLM:-0}"
@@ -173,11 +180,15 @@ echo "=== sweep $TAG ($(date -u +%H:%M:%S)): $SPECS  [instruction: ${INSTRUCTION
 for s in "${!SPEC[@]}"; do
     arm=${SPEC[$s]%%:*}; n=${SPEC[$s]##*:}
     case "$arm" in kv|ctx|eager|pass|cap1|cap2|taper|shadow|prio|cb) ;;
+        tc[0-9]*|tcs[0-9]*) [[ "$arm" =~ ^tcs?[1-9][0-9]*$ ]] || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         cbt[0-9]*|cbk[0-9]*|cbs[0-9]*|cbsn[0-9]*) [[ "$arm" =~ ^cb(t[0-9]+(\.[0-9]+)?|k[1-9][0-9]*|sn?[0-9]+(\.[0-9]+)?)$ ]] \
             || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         *) echo "bad arm in ${SPEC[$s]}" >&2; exit 2 ;; esac
     if [[ ( "$arm" == taper || "$arm" == shadow ) && -z "$PRED_COEFFS" ]]; then
         echo "arm $arm needs PRED_COEFFS=a,b,c" >&2; exit 2
+    fi
+    if [[ "$arm" == tc* && -z "$TC_IDLE" ]]; then
+        echo "arm $arm needs TC_IDLE (seconds, from task_gaps.py)" >&2; exit 2
     fi
     if [[ ( "$arm" == prio || "$arm" == cb* ) && -z "$VICTIM_PRIORITY" ]]; then
         echo "arm $arm needs VICTIM_PRIORITY (e.g. 1)" >&2; exit 2
@@ -200,6 +211,10 @@ for s in "${!SPEC[@]}"; do
         taper|shadow) policy=taper
              extra=(-e DYN_TAPER_MODE=taper -e "DYN_TAPER_PREDICTOR_COEFFS=$PRED_COEFFS")
              [[ "$arm" == shadow ]] && extra+=(-e DYN_TAPER_SHADOW_MODE=true) ;;
+        tc*) policy=taper
+             extra=(-e DYN_TAPER_MODE=taskcap -e "DYN_TAPER_TASK_CAP=${arm##*[a-z]}"
+                    -e "DYN_TAPER_TASK_IDLE_SECONDS=$TC_IDLE" -e "DYN_TAPER_MAX_HOLD_SECONDS=$TC_MAX_HOLD")
+             [[ "$arm" == tcs* ]] && extra+=(-e DYN_TAPER_SHADOW_MODE=true) ;;
         prio) vllm_args="$vllm_args --scheduling-policy priority" ;;
         cb*) extra=(-e DYN_TAPER_ENGINE=class_blind -e "DYN_TAPER_PRIORITY_MIN=$PRIORITY_MIN"
                     -e "DYN_TAPER_PREFILL_COEFFS=$ENGINE_PREFILL_COEFFS"

@@ -27,8 +27,10 @@ Workflows" design (Gandhi, Kozyrakis) on top of the router add-on:
 
 Modes (``TaperModeConfig.mode``): ``eager`` (admit everything; passthrough with
 telemetry), ``cap`` (at most ``cap_k`` in-flight requests per task: the fixed-cap
-baselines; ``cap_k=1`` serializes a task), ``taper`` (the policy above). The
-earlier gate stays available as ``legacy`` (``gate.py``).
+baselines; ``cap_k=1`` serializes a task), ``taper`` (the policy above),
+``taskcap`` (at most ``task_cap`` active tasks; new tasks queue FIFO, requests of
+active tasks and interactive requests are never held; see ``_taskcap_admit_locked``).
+The earlier gate stays available as ``legacy`` (``gate.py``).
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ from dynamo.taper_router.pace_predictor import PaceLatencyPredictor
 
 logger = logging.getLogger(__name__)
 
-MODES = ("eager", "cap", "taper")
+MODES = ("eager", "cap", "taper", "taskcap")
 
 
 @dataclass
@@ -68,6 +70,10 @@ class TaperModeConfig:
     max_release_per_tick: int = 4
     observed_window_seconds: float = 1.0
     shadow_mode: bool = False
+    # taskcap mode: most tasks active at once, and how long a task with no
+    # in-flight request stays active after its last request (no task-end signal).
+    task_cap: int = 20
+    task_idle_seconds: float = 60.0
 
 
 @dataclass
@@ -115,9 +121,15 @@ class AgenticTaperGate:
             config.pred_a_ms, config.pred_b_ms, config.pred_c_ms,
             window=4000, refit_interval=config.refit_interval_seconds,
         )
+        # taskcap: active task -> last activity (admission or completion), FIFO
+        # of queued new tasks -> queued since, and every task ever activated.
+        self._active: Dict[str, float] = {}
+        self._task_queue: Dict[str, float] = {}
+        self._ever_active: Set[str] = set()
         self._loop_task: Optional[asyncio.Task] = None
         self.stats = dict(protected=0, opportunistic=0, deferred=0, released=0,
-                          promoted=0, forced=0, shadow_would_defer=0)
+                          promoted=0, forced=0, shadow_would_defer=0, activated=0,
+                          reaped=0, reactivated=0, task_forced=0)
         self._log_interval_s = 30.0
         self._last_log = time.monotonic()
 
@@ -128,10 +140,11 @@ class AgenticTaperGate:
             c = self._cfg
             logger.info(
                 "AgenticTaperGate started (mode=%s cap_k=%d rho=%.2f tau_interactive=%.2fms "
-                "tau_agent=%.2fms T=%.3f+%.4f*n+%.3e*L ms permit=%.2fs max_hold=%.0fs shadow=%s)",
+                "tau_agent=%.2fms T=%.3f+%.4f*n+%.3e*L ms permit=%.2fs max_hold=%.0fs shadow=%s "
+                "task_cap=%d task_idle=%.0fs)",
                 c.mode, c.cap_k, c.rho, c.tpot_interactive_ms, c.tpot_agent_ms,
                 c.pred_a_ms, c.pred_b_ms, c.pred_c_ms, c.permit_window_seconds,
-                c.max_hold_seconds, c.shadow_mode)
+                c.max_hold_seconds, c.shadow_mode, c.task_cap, c.task_idle_seconds)
 
     async def stop(self) -> None:
         for tid, t in self._tasks.items():
@@ -219,6 +232,9 @@ class AgenticTaperGate:
             elif mode == "cap":
                 admit = len(t.inflight) < self._cfg.cap_k and not t.deferred
                 protected = slot_free
+            elif mode == "taskcap":
+                protected = False
+                admit = is_interactive or self._taskcap_admit_locked(task_id, start)
             else:  # taper
                 if slot_free:
                     admit, protected = True, True
@@ -228,6 +244,8 @@ class AgenticTaperGate:
             if self._cfg.shadow_mode and not admit:
                 self.stats["shadow_would_defer"] += 1
                 admit = True
+                if mode == "taskcap":  # track it as active, as the live gate would later
+                    self._activate_locked(task_id, start)
             if admit:
                 self._admit_locked(t, request_id, protected=protected,
                                    is_interactive=is_interactive, prompt_tokens=prompt_tokens)
@@ -241,6 +259,8 @@ class AgenticTaperGate:
                         task_id, request_id, mode, prompt_tokens, len(self._pending))
             if mode == "taper":
                 self._promote_locked(task_id)
+            elif mode == "taskcap":
+                self._task_queue.setdefault(task_id, start)
         try:
             await asyncio.wait_for(p.event.wait(), timeout=self._cfg.max_hold_seconds)
         except asyncio.TimeoutError:
@@ -253,6 +273,10 @@ class AgenticTaperGate:
                     self.stats["forced"] += 1
                     logger.info("taper.forced_admit task=%s request=%s after %.1fs",
                                 task_id, request_id, self._cfg.max_hold_seconds)
+                    if self._cfg.mode == "taskcap" and task_id not in self._active:
+                        self.stats["task_forced"] += 1
+                        self._activate_locked(task_id, time.monotonic())
+                        self._release_task_locked(task_id)
         except asyncio.CancelledError:
             # Client went away while held. Never leave it queued (it would later
             # take a protected slot nobody frees); if it was released meanwhile,
@@ -274,6 +298,8 @@ class AgenticTaperGate:
         t = self._tasks.get(p.task_id)
         if t is not None and p in t.deferred:
             t.deferred.remove(p)
+        if t is not None and not t.deferred:  # e.g. its only held client went away
+            self._task_queue.pop(p.task_id, None)
 
     def _release_locked(self, p: _Pending, *, protected: bool) -> None:
         self._drop_pending_locked(p)
@@ -293,6 +319,50 @@ class AgenticTaperGate:
         self.stats["promoted"] += 1
         logger.info("taper.reconcile released=1 promoted task=%s request=%s", task_id, nxt.key)
 
+    # ------------------------------------------------------------------ taskcap
+    def _taskcap_admit_locked(self, task_id: str, now: float) -> bool:
+        """Admit if the task is active, was active before (reaped by the idle
+        timeout while still running: never hold it), or a slot is free and no
+        task is queued ahead of it."""
+        if task_id in self._active:
+            self._active[task_id] = now
+            return True
+        if task_id in self._ever_active:
+            self.stats["reactivated"] += 1
+            self._activate_locked(task_id, now)
+            return True
+        if not self._task_queue and len(self._active) < self._cfg.task_cap:
+            self._activate_locked(task_id, now)
+            return True
+        return False
+
+    def _activate_locked(self, task_id: str, now: float) -> None:
+        queued_since = self._task_queue.pop(task_id, None)
+        self._active[task_id] = now
+        self._ever_active.add(task_id)
+        self.stats["activated"] += 1
+        logger.info("taper.task_activate task=%s waited=%.2fs active=%d queued=%d",
+                    task_id, 0.0 if queued_since is None else now - queued_since,
+                    len(self._active), len(self._task_queue))
+
+    def _release_task_locked(self, task_id: str) -> None:
+        t = self._tasks.get(task_id)
+        while t is not None and t.deferred:
+            self._release_locked(t.deferred[0], protected=False)
+            self.stats["released"] += 1
+
+    def _reconcile_taskcap_locked(self) -> None:
+        now = time.monotonic()
+        for task_id, last in list(self._active.items()):
+            t = self._tasks.get(task_id)
+            if (t is None or not t.inflight) and now - last >= self._cfg.task_idle_seconds:
+                del self._active[task_id]
+                self.stats["reaped"] += 1
+        while self._task_queue and len(self._active) < self._cfg.task_cap:
+            task_id = next(iter(self._task_queue))
+            self._activate_locked(task_id, now)
+            self._release_task_locked(task_id)
+
     async def after_request(self, task_id: str, *, protected: bool,
                             request_id: Optional[str] = None) -> None:
         if request_id is None:
@@ -307,6 +377,8 @@ class AgenticTaperGate:
         self._interactive_inflight.discard(request_id)
         if t is None:
             return
+        if task_id in self._active:
+            self._active[task_id] = time.monotonic()
         if t.protected == request_id:
             t.protected = None
             if self._cfg.mode == "taper":
@@ -345,6 +417,9 @@ class AgenticTaperGate:
                 self.predictor.maybe_refit(now)
 
     def _reconcile_locked(self) -> None:
+        if self._cfg.mode == "taskcap":
+            self._reconcile_taskcap_locked()
+            return
         if self._cfg.mode != "taper" or not self._pending:
             return
         # Invariant: a task with deferred work and a free slot gets a protected request.
@@ -370,9 +445,10 @@ class AgenticTaperGate:
         n, l = self._projected()
         obs = self._observed_ms()
         logger.info(
-            "taper.load mode=%s tasks=%d with_protected=%d inflight=%d pending=%d interactive=%d "
-            "n=%s ctx_k=%s obs_ms=%s tau_ms=%.2f coeffs=%s mape=%s stats=%s",
-            self._cfg.mode, len(self._tasks),
+            "taper.load mode=%s tasks=%d active=%d queued=%d with_protected=%d inflight=%d "
+            "pending=%d interactive=%d n=%s ctx_k=%s obs_ms=%s tau_ms=%.2f coeffs=%s mape=%s "
+            "stats=%s",
+            self._cfg.mode, len(self._tasks), len(self._active), len(self._task_queue),
             sum(1 for t in self._tasks.values() if t.protected is not None),
             sum(len(t.inflight) for t in self._tasks.values()), len(self._pending),
             len(self._interactive_inflight), None if n is None else int(n),
@@ -388,6 +464,8 @@ class AgenticTaperGate:
                 "tasks_total": len(self._tasks),
                 "pending": len(self._pending),
                 "interactive_inflight": len(self._interactive_inflight),
+                "active_tasks": len(self._active),
+                "queued_tasks": len(self._task_queue),
                 "tasks": [
                     {"task_id": tid, "protected": t.protected is not None,
                      "inflight": len(t.inflight), "deferred": len(t.deferred),
@@ -402,4 +480,6 @@ class AgenticTaperGate:
         async with self._lock:
             return {"counters": dict(self.stats),
                     "gauges": {"tasks_total": len(self._tasks), "pending": len(self._pending),
-                               "interactive_inflight": len(self._interactive_inflight)}}
+                               "interactive_inflight": len(self._interactive_inflight),
+                               "active_tasks": len(self._active),
+                               "queued_tasks": len(self._task_queue)}}

@@ -38,6 +38,8 @@ class TaperRouterConfig(DynamoRouterConfig):
     predictor_coeffs: str = "0,0,0"
     online_refit: bool = True
     max_hold_seconds: float = 60.0
+    task_cap: int = 20
+    task_idle_seconds: float = 60.0
     interactive_session_prefix: str = "victim-"
     model_name: Optional[str] = None
     model_path: Optional[str] = None
@@ -75,6 +77,8 @@ class TaperRouterConfig(DynamoRouterConfig):
             online_refit=self.online_refit,
             permit_window_seconds=self.admit_settle_seconds,
             max_hold_seconds=self.max_hold_seconds,
+            task_cap=self.task_cap,
+            task_idle_seconds=self.task_idle_seconds,
             reconcile_interval_seconds=self.reconcile_interval_seconds,
             max_release_per_tick=self.max_release_per_tick,
             shadow_mode=self.shadow_mode,
@@ -90,6 +94,10 @@ class TaperRouterConfig(DynamoRouterConfig):
             raise ValueError("--rho must be in [0, 1]")
         if self.max_hold_seconds <= 0:
             raise ValueError("--max-hold-seconds must be > 0")
+        if self.task_cap < 1:
+            raise ValueError("--task-cap must be >= 1")
+        if self.task_idle_seconds <= 0:
+            raise ValueError("--task-idle-seconds must be > 0")
         self.parsed_coeffs()
         if self.load_threshold <= 0:
             raise ValueError("--load-threshold must be > 0")
@@ -186,7 +194,8 @@ class TaperArgGroup(ArgGroup):
             "context gate, gate.py), eager (admit everything, telemetry only), "
             "cap (at most --cap-k in-flight requests per task), taper (one "
             "protected request per task plus slack-budgeted opportunistic "
-            "admission, agentic_gate.py) (default: legacy).",
+            "admission, agentic_gate.py), taskcap (at most --task-cap active "
+            "tasks; new tasks queue) (default: legacy).",
             arg_type=str,
         )
         add_argument(
@@ -246,8 +255,26 @@ class TaperArgGroup(ArgGroup):
             flag_name="--max-hold-seconds",
             env_var="DYN_TAPER_MAX_HOLD_SECONDS",
             default=60.0,
-            help="eager/cap/taper modes: longest a request is held before a "
+            help="eager/cap/taper/taskcap modes: longest a request is held before a "
             "forced admit (default: 60.0). legacy uses --defer-timeout-seconds.",
+            arg_type=float,
+        )
+        add_argument(
+            g,
+            flag_name="--task-cap",
+            env_var="DYN_TAPER_TASK_CAP",
+            default=20,
+            help="taskcap mode: most tasks active at once; a new task's "
+            "requests wait until one becomes idle (default: 20).",
+            arg_type=int,
+        )
+        add_argument(
+            g,
+            flag_name="--task-idle-seconds",
+            env_var="DYN_TAPER_TASK_IDLE_SECONDS",
+            default=60.0,
+            help="taskcap mode: a task with no request in flight stops "
+            "counting as active this long after its last request (default: 60.0).",
             arg_type=float,
         )
         add_argument(
