@@ -43,6 +43,8 @@
 #   cbsn<M> cbs<M> that regulates only while an interactive request is running
 #           (DYN_TAPER_TAU_AGENT_MS=1e9; by default agents are held to a
 #           21.63 ms target among themselves when no interactive request runs)
+# or both at once (ENGINE_VS_TASKCAP_PREREG.md):
+#   tc<C>cbsn<M>  taskcap router tc<C> in front of an engine running cbsn<M>
 # VICTIM_PRIORITY stamps nvext.agent_hints.priority on every interactive
 # request (set it for every arm of a comparison so request bodies match).
 # MOUNT_VLLM=1 mounts this checkout's components/src/dynamo/vllm over the
@@ -180,20 +182,25 @@ echo "=== sweep $TAG ($(date -u +%H:%M:%S)): $SPECS  [instruction: ${INSTRUCTION
 for s in "${!SPEC[@]}"; do
     arm=${SPEC[$s]%%:*}; n=${SPEC[$s]##*:}
     case "$arm" in kv|ctx|eager|pass|cap1|cap2|taper|shadow|prio|cb) ;;
+        tc[0-9]*cbsn[0-9]*) [[ "$arm" =~ ^tc[1-9][0-9]*cbsn[0-9]+(\.[0-9]+)?$ ]] || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         tc[0-9]*|tcs[0-9]*) [[ "$arm" =~ ^tcs?[1-9][0-9]*$ ]] || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         cbt[0-9]*|cbk[0-9]*|cbs[0-9]*|cbsn[0-9]*) [[ "$arm" =~ ^cb(t[0-9]+(\.[0-9]+)?|k[1-9][0-9]*|sn?[0-9]+(\.[0-9]+)?)$ ]] \
             || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         *) echo "bad arm in ${SPEC[$s]}" >&2; exit 2 ;; esac
+    # Router (tc) and engine (cb) parts of the arm; a combined arm has both.
+    tc_part=""; cb_part=""
+    case "$arm" in tc*cbsn*) tc_part=${arm%%cbsn*}; cb_part=cbsn${arm#*cbsn} ;;
+        tc*) tc_part=$arm ;; cb*) cb_part=$arm ;; esac
     if [[ ( "$arm" == taper || "$arm" == shadow ) && -z "$PRED_COEFFS" ]]; then
         echo "arm $arm needs PRED_COEFFS=a,b,c" >&2; exit 2
     fi
     if [[ "$arm" == tc* && -z "$TC_IDLE" ]]; then
         echo "arm $arm needs TC_IDLE (seconds, from task_gaps.py)" >&2; exit 2
     fi
-    if [[ ( "$arm" == prio || "$arm" == cb* ) && -z "$VICTIM_PRIORITY" ]]; then
+    if [[ ( "$arm" == prio || -n "$cb_part" ) && -z "$VICTIM_PRIORITY" ]]; then
         echo "arm $arm needs VICTIM_PRIORITY (e.g. 1)" >&2; exit 2
     fi
-    if [[ "$arm" == cb* ]] && (( VICTIM_PRIORITY < PRIORITY_MIN )); then
+    if [[ -n "$cb_part" ]] && (( VICTIM_PRIORITY < PRIORITY_MIN )); then
         echo "arm cb: VICTIM_PRIORITY=$VICTIM_PRIORITY < PRIORITY_MIN=$PRIORITY_MIN would regulate the interactive requests" >&2; exit 2
     fi
     run="sw$TAG-$arm-n$n"; RUN[$s]=$run; PORT[$s]=$((8100 + PORT_BASE + 100 * s))
@@ -211,21 +218,25 @@ for s in "${!SPEC[@]}"; do
         taper|shadow) policy=taper
              extra=(-e DYN_TAPER_MODE=taper -e "DYN_TAPER_PREDICTOR_COEFFS=$PRED_COEFFS")
              [[ "$arm" == shadow ]] && extra+=(-e DYN_TAPER_SHADOW_MODE=true) ;;
-        tc*) policy=taper
-             extra=(-e DYN_TAPER_MODE=taskcap -e "DYN_TAPER_TASK_CAP=${arm##*[a-z]}"
-                    -e "DYN_TAPER_TASK_IDLE_SECONDS=$TC_IDLE" -e "DYN_TAPER_MAX_HOLD_SECONDS=$TC_MAX_HOLD")
-             [[ "$arm" == tcs* ]] && extra+=(-e DYN_TAPER_SHADOW_MODE=true) ;;
         prio) vllm_args="$vllm_args --scheduling-policy priority" ;;
-        cb*) extra=(-e DYN_TAPER_ENGINE=class_blind -e "DYN_TAPER_PRIORITY_MIN=$PRIORITY_MIN"
+    esac
+    if [[ -n "$tc_part" ]]; then
+        policy=taper
+        extra+=(-e DYN_TAPER_MODE=taskcap -e "DYN_TAPER_TASK_CAP=${tc_part##*[a-z]}"
+                -e "DYN_TAPER_TASK_IDLE_SECONDS=$TC_IDLE" -e "DYN_TAPER_MAX_HOLD_SECONDS=$TC_MAX_HOLD")
+        [[ "$tc_part" == tcs* ]] && extra+=(-e DYN_TAPER_SHADOW_MODE=true)
+    fi
+    case "$cb_part" in
+        cb*) extra+=(-e DYN_TAPER_ENGINE=class_blind -e "DYN_TAPER_PRIORITY_MIN=$PRIORITY_MIN"
                     -e "DYN_TAPER_PREFILL_COEFFS=$ENGINE_PREFILL_COEFFS"
                     -e "DYN_TAPER_TRACE=/workspace/$OUT_REL/$run/taper_engine.jsonl")
              [[ -n "$ENGINE_COEFFS" ]] && extra+=(-e "DYN_TAPER_COEFFS=$ENGINE_COEFFS")
-             case "$arm" in
-                 cbt*) extra+=(-e "DYN_TAPER_TAU_INTERACTIVE_MS=$(python3 -c "print(round($ENGINE_TAU_MS * ${arm#cbt}, 3))")") ;;
-                 cbk*) extra+=(-e "DYN_TAPER_K=${arm#cbk}") ;;
-                 cbsn*) extra+=(-e "DYN_TAPER_DEADLINE=$ENGINE_DEADLINE" -e "DYN_TAPER_SLACK_MARGIN=${arm#cbsn}"
+             case "$cb_part" in
+                 cbt*) extra+=(-e "DYN_TAPER_TAU_INTERACTIVE_MS=$(python3 -c "print(round($ENGINE_TAU_MS * ${cb_part#cbt}, 3))")") ;;
+                 cbk*) extra+=(-e "DYN_TAPER_K=${cb_part#cbk}") ;;
+                 cbsn*) extra+=(-e "DYN_TAPER_DEADLINE=$ENGINE_DEADLINE" -e "DYN_TAPER_SLACK_MARGIN=${cb_part#cbsn}"
                                 -e DYN_TAPER_TAU_AGENT_MS=1e9) ;;
-                 cbs*) extra+=(-e "DYN_TAPER_DEADLINE=$ENGINE_DEADLINE" -e "DYN_TAPER_SLACK_MARGIN=${arm#cbs}") ;;
+                 cbs*) extra+=(-e "DYN_TAPER_DEADLINE=$ENGINE_DEADLINE" -e "DYN_TAPER_SLACK_MARGIN=${cb_part#cbs}") ;;
              esac ;;
     esac
     (( MOUNT_VLLM )) && extra+=(-v "$REPO/components/src/dynamo/vllm:$SITE_VLLM")
@@ -308,7 +319,7 @@ for s in "${!SPEC[@]}"; do
         log=$(sed 's/\x1b\[[0-9;]*m//g' "$OUT/$run/stack.log")
         gate=" defers=$(grep -c 'taper.defer' <<<"$log" || true) forced=$(grep -c 'taper.forced_admit' <<<"$log" || true)"
     fi
-    if [[ "$run" == *-cb-* || "$run" == *-cbt*-* || "$run" == *-cbk*-* || "$run" == *-cbs*-* ]]; then
+    if [[ "$run" == *-cb-* || "$run" == *-cbt*-* || "$run" == *-cbk*-* || "$run" == *-cbs*-* || "$run" == *-tc*cbsn*-* ]]; then
         log=$(sed 's/\x1b\[[0-9;]*m//g' "$OUT/$run/stack.log")
         gate=" engine: $(grep -o 'taper.engine steps=.*' <<<"$log" | tail -1 || true)"
         grep -q 'taper.engine disabled' <<<"$log" && gate+=" [DISABLED: $(grep -m1 -o 'taper.engine disabled.*' <<<"$log")]"

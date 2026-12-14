@@ -67,7 +67,8 @@ def engine_health(root: str, run: str) -> dict:
     steps; decision time p99 is the worst per-line p99.
     """
     path = os.path.join(root, run, "stack.log")
-    h = {"disabled": False, "pred_err": None, "decide_p99_us": None, "line": ""}
+    h = {"disabled": False, "pred_err": None, "decide_p99_us": None, "regulated": 0,
+         "skipped": 0, "line": ""}
     if not os.path.exists(path):
         return h
     tot = defaultdict(int)
@@ -99,6 +100,7 @@ def engine_health(root: str, run: str) -> dict:
                 break
     if p99s:
         h["decide_p99_us"] = max(p99s)
+    h["regulated"], h["skipped"] = tot["regulated"], tot["skipped"]
     if n_lines:
         share = f"{tot['skipped'] / tot['regulated']:.1%}" if tot["regulated"] else "-"
         err = "-" if h["pred_err"] is None else f"{h['pred_err']:.1%}"

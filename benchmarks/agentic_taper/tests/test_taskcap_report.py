@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from taskcap_report import gate_log  # noqa: E402
+from taskcap_report import ARM, engine_rule, gate_log, healthy  # noqa: E402
 
 LOG = """\
 2026-12-13T06:10:00Z  INFO agentic_gate: taper.task_activate task=a waited=0.00s active=1 queued=0
@@ -41,6 +41,47 @@ class GateLogTest(unittest.TestCase):
 
     def test_missing_log(self):
         self.assertIsNone(gate_log("/nonexistent/stack.log")["active_held"])
+
+
+class ArmNameTest(unittest.TestCase):
+    def test_arms_and_tags(self):
+        for name, want in [("swe1-kv-n28", ("e1", "kv", "28")),
+                           ("swe1-tc20-n28", ("e1", "tc20", "28")),
+                           ("swe1-cbsn0.9-n28", ("e1", "cbsn0.9", "28")),
+                           ("swe1-tc20cbsn0.9-n28", ("e1", "tc20cbsn0.9", "28"))]:
+            self.assertEqual(ARM.match(name).groups(), want)
+        self.assertIsNone(ARM.match("swe1-cbs0.9-n28"))
+
+
+class EngineRuleTest(unittest.TestCase):
+    M = {"inter": 0.80, "kv_inter": 0.55, "p90": 1.20, "thr_kv": 0.95, "thr": 250.0}
+
+    def test_boundaries_pass(self):
+        self.assertTrue(all(engine_rule(self.M, {"thr": 250.0, "inter": 0.85}).values()))
+
+    def test_each_rule_fails_alone(self):
+        for key, val, rule in [("inter", 0.79, "E1"), ("kv_inter", 0.56, "E2"),
+                               ("p90", 1.21, "E3"), ("thr_kv", 0.94, "E4")]:
+            got = engine_rule({**self.M, key: val})
+            self.assertFalse(got[rule], rule)
+            self.assertEqual(sum(not v for v in got.values()), 1 + (rule == "E1"), rule)
+
+    def test_comparison_with_taskcap(self):
+        got = engine_rule(self.M, {"thr": 250.1, "inter": 0.86})
+        self.assertEqual((got["C1"], got["C2"]), (False, False))
+
+
+class HealthTest(unittest.TestCase):
+    A = type("A", (), {"max_pred_err": 0.15, "max_decide_p99_us": 1000.0})
+    H = {"disabled": False, "regulated": 100, "skipped": 10, "pred_err": 0.08, "decide_p99_us": 400.0}
+
+    def test_healthy(self):
+        self.assertTrue(healthy(self.H, self.A))
+
+    def test_unhealthy(self):
+        for k, v in [("disabled", True), ("regulated", 0), ("skipped", 0), ("pred_err", None),
+                     ("pred_err", 0.16), ("decide_p99_us", 1001.0)]:
+            self.assertFalse(healthy({**self.H, k: v}, self.A), (k, v))
 
 
 if __name__ == "__main__":
