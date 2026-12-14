@@ -75,9 +75,9 @@ def engine_health(root: str, run: str) -> dict:
     errs, p99s, max_run, n_lines = [], [], 0, 0
     for line in open(path, errors="replace"):
         line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "taper.engine disabled" in line:
+        if "taper.engine disabled" in line or "decode_regulation disabled" in line:
             h["disabled"] = True
-        if "taper.engine steps=" not in line:
+        if "taper.engine steps=" not in line and "decode_regulation steps=" not in line:
             continue
         n_lines += 1
         kv = dict(re.findall(r"(\w+(?:/\w+)?)=(\S+)", line[line.index("steps="):]))

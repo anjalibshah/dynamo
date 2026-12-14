@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from engine_ab_report import engine_health  # noqa: E402
 from taskcap_report import ARM, engine_rule, gate_log, healthy  # noqa: E402
 
 LOG = """\
@@ -48,7 +49,9 @@ class ArmNameTest(unittest.TestCase):
         for name, want in [("swe1-kv-n28", ("e1", "kv", "28")),
                            ("swe1-tc20-n28", ("e1", "tc20", "28")),
                            ("swe1-cbsn0.9-n28", ("e1", "cbsn0.9", "28")),
-                           ("swe1-tc20cbsn0.9-n28", ("e1", "tc20cbsn0.9", "28"))]:
+                           ("swe1-tc20cbsn0.9-n28", ("e1", "tc20cbsn0.9", "28")),
+                           ("swev1-dr0.9-n28", ("ev1", "dr0.9", "28")),
+                           ("swev1-tc20dr0.9-n28", ("ev1", "tc20dr0.9", "28"))]:
             self.assertEqual(ARM.match(name).groups(), want)
         self.assertIsNone(ARM.match("swe1-cbs0.9-n28"))
 
@@ -82,6 +85,20 @@ class HealthTest(unittest.TestCase):
         for k, v in [("disabled", True), ("regulated", 0), ("skipped", 0), ("pred_err", None),
                      ("pred_err", 0.16), ("decide_p99_us", 1001.0)]:
             self.assertFalse(healthy({**self.H, k: v}, self.A), (k, v))
+
+
+class EngineHealthLogTest(unittest.TestCase):
+    def test_both_log_names(self):
+        for prefix in ("taper.engine", "decode_regulation"):
+            with tempfile.TemporaryDirectory() as d:
+                os.mkdir(os.path.join(d, "r"))
+                with open(os.path.join(d, "r", "stack.log"), "w") as f:
+                    f.write(f"INFO {prefix} steps=500 interactive=40 regulated=300 engaged=200 "
+                            "skipped=90 forced=1 max_skip_run=3 pred_err_p50=6.0% bias=1.010 "
+                            "decide_p50/p99=40/300us\n")
+                h = engine_health(d, "r")
+            self.assertEqual((h["regulated"], h["skipped"], h["decide_p99_us"]), (300, 90, 300.0), prefix)
+            self.assertAlmostEqual(h["pred_err"], 0.06)
 
 
 if __name__ == "__main__":

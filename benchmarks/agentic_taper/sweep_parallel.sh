@@ -43,8 +43,12 @@
 #   cbsn<M> cbs<M> that regulates only while an interactive request is running
 #           (DYN_TAPER_TAU_AGENT_MS=1e9; by default agents are held to a
 #           21.63 ms target among themselves when no interactive request runs)
+#   dr<M>   the decode-regulation PR's scheduler (#17616, an image built from
+#           it): DYN_DECODE_REGULATION_MODE=class_blind, deadline-aware target
+#           ENGINE_DEADLINE, slack margin M; regulates only while an
+#           interactive request decodes (needs VICTIM_PRIORITY)
 # or both at once (ENGINE_VS_TASKCAP_PREREG.md):
-#   tc<C>cbsn<M>  taskcap router tc<C> in front of an engine running cbsn<M>
+#   tc<C>cbsn<M>, tc<C>dr<M>  taskcap router tc<C> in front of that engine arm
 # VICTIM_PRIORITY stamps nvext.agent_hints.priority on every interactive
 # request (set it for every arm of a comparison so request bodies match).
 # MOUNT_VLLM=1 mounts this checkout's components/src/dynamo/vllm over the
@@ -182,7 +186,8 @@ echo "=== sweep $TAG ($(date -u +%H:%M:%S)): $SPECS  [instruction: ${INSTRUCTION
 for s in "${!SPEC[@]}"; do
     arm=${SPEC[$s]%%:*}; n=${SPEC[$s]##*:}
     case "$arm" in kv|ctx|eager|pass|cap1|cap2|taper|shadow|prio|cb) ;;
-        tc[0-9]*cbsn[0-9]*) [[ "$arm" =~ ^tc[1-9][0-9]*cbsn[0-9]+(\.[0-9]+)?$ ]] || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
+        tc[0-9]*cbsn[0-9]*|tc[0-9]*dr[0-9]*|dr[0-9]*) [[ "$arm" =~ ^(tc[1-9][0-9]*)?(cbsn|dr)[0-9]+(\.[0-9]+)?$ && "$arm" != cbsn* ]] \
+            || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         tc[0-9]*|tcs[0-9]*) [[ "$arm" =~ ^tcs?[1-9][0-9]*$ ]] || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
         cbt[0-9]*|cbk[0-9]*|cbs[0-9]*|cbsn[0-9]*) [[ "$arm" =~ ^cb(t[0-9]+(\.[0-9]+)?|k[1-9][0-9]*|sn?[0-9]+(\.[0-9]+)?)$ ]] \
             || { echo "bad arm in ${SPEC[$s]}" >&2; exit 2; } ;;
@@ -190,7 +195,8 @@ for s in "${!SPEC[@]}"; do
     # Router (tc) and engine (cb) parts of the arm; a combined arm has both.
     tc_part=""; cb_part=""
     case "$arm" in tc*cbsn*) tc_part=${arm%%cbsn*}; cb_part=cbsn${arm#*cbsn} ;;
-        tc*) tc_part=$arm ;; cb*) cb_part=$arm ;; esac
+        tc*dr*) tc_part=${arm%%dr*}; cb_part=dr${arm#*dr} ;;
+        tc*) tc_part=$arm ;; cb*|dr*) cb_part=$arm ;; esac
     if [[ ( "$arm" == taper || "$arm" == shadow ) && -z "$PRED_COEFFS" ]]; then
         echo "arm $arm needs PRED_COEFFS=a,b,c" >&2; exit 2
     fi
@@ -238,6 +244,12 @@ for s in "${!SPEC[@]}"; do
                                 -e DYN_TAPER_TAU_AGENT_MS=1e9) ;;
                  cbs*) extra+=(-e "DYN_TAPER_DEADLINE=$ENGINE_DEADLINE" -e "DYN_TAPER_SLACK_MARGIN=${cb_part#cbs}") ;;
              esac ;;
+        dr*) extra+=(-e DYN_DECODE_REGULATION_MODE=class_blind -e "DYN_DECODE_REGULATION_PRIORITY_MIN=$PRIORITY_MIN"
+                     -e "DYN_DECODE_REGULATION_DEADLINE=$ENGINE_DEADLINE"
+                     -e "DYN_DECODE_REGULATION_SLACK_MARGIN=${cb_part#dr}"
+                     -e "DYN_DECODE_REGULATION_PREFILL_COEFFS=$ENGINE_PREFILL_COEFFS"
+                     -e "DYN_DECODE_REGULATION_TRACE=/workspace/$OUT_REL/$run/regulation.jsonl")
+             [[ -n "$ENGINE_COEFFS" ]] && extra+=(-e "DYN_DECODE_REGULATION_COEFFS=$ENGINE_COEFFS") ;;
     esac
     (( MOUNT_VLLM )) && extra+=(-v "$REPO/components/src/dynamo/vllm:$SITE_VLLM")
     for kv in $EXTRA_ENV; do extra+=(-e "${kv//\{RUN_DIR\}//workspace/$OUT_REL/$run}"); done

@@ -4,12 +4,12 @@
 """Score the task-admission experiments against their pre-registered rules.
 
 Pools runs sw<tag>-<arm>-n<agents> over every --sweep (one tag per rep). Arms:
-kv (stock), tc<C> (taskcap, cap C), cbsn<M> (engine decode regulation) and
-tc<C>cbsn<M> (both). Per run, as tradeoff_report.py: interactive on target
-(500 ms + 3 x 6.16 ms per token, T80 window), tasks/h to T80, agent task wall
-time p90, solved. From the taper_router stack.log of tc runs: queue waits
+kv (stock), tc<C> (taskcap, cap C), engine decode regulation (cbsn<M>, or dr<M>
+for the decode-regulation PR's scheduler) and tc<C>cbsn<M> / tc<C>dr<M> (both).
+Per run, as tradeoff_report.py: interactive on target (500 ms + 3 x 6.16 ms per
+token, T80 window), tasks/h to T80, agent task wall time p90, solved. From the taper_router stack.log of tc runs: queue waits
 (taper.task_activate waited=), forced task admits, and held requests of tasks
-that were already active (must be 0). From cbsn runs: engine health as
+that were already active (must be 0). From engine runs: engine health as
 engine_ab_report.py (skip share, step-time error, decision p99).
 
 Noise check: if the kv runs at a load differ by more than --noise in
@@ -24,7 +24,7 @@ against the mean kv at the same load:
   B5  solved rate within 5 points of kv (all runs of the arm vs all kv runs)
   B6  no request of an active task held; forced task admits < 5% of tasks
 
---rules engine (ENGINE_VS_TASKCAP_PREREG.md §7), per cbsn arm, same means:
+--rules engine (ENGINE_VS_TASKCAP_PREREG.md §7), per engine arm, same means:
   E1  interactive >= 0.80
   E2  interactive >= kv + 0.25
   E3  task p90 <= 1.20 x kv
@@ -33,8 +33,8 @@ against the mean kv at the same load:
   E6  every run regulated (not failed open, steps regulated and skipped),
       step-time median error <= 0.15, decision p99 <= 1000 us
 and against each tc arm (no combined arm):
-  C1  cbsn throughput >= tc throughput
-  C2  cbsn interactive >= tc interactive - 0.05
+  C1  engine arm throughput >= tc throughput
+  C2  engine arm interactive >= tc interactive - 0.05
 Other arms are reported against kv with no rule; per-rep pairs are printed.
 
     python3 taskcap_report.py --sweep t1 --sweep t2 --suite=-mm \\
@@ -56,7 +56,7 @@ from collections import defaultdict
 from engine_ab_report import engine_health, pct, score
 from sweep_report import score_run
 
-ARM = re.compile(r"sw(.+?)-(kv|tc\d+|cbsn[\d.]+|tc\d+cbsn[\d.]+)-n(\d+)$")
+ARM = re.compile(r"sw(.+?)-(kv|tc\d+|(?:tc\d+)?(?:cbsn|dr)[\d.]+)-n(\d+)$")
 LOAD = re.compile(r"taper\.load .*stats=(\{.*\})")
 ACTIVATE = re.compile(r"taper\.task_activate task=(\S+) waited=([\d.]+)s")
 DEFER = re.compile(r"taper\.defer task=(\S+)")
@@ -100,8 +100,12 @@ def engine_rule(m: dict, tc: dict | None = None) -> dict:
     return out
 
 
+def is_engine(arm: str) -> bool:
+    return "cbsn" in arm or "dr" in arm
+
+
 def arm_order(arm: str) -> tuple:
-    kind = 0 if arm == "kv" else 1 if "cbsn" not in arm else 2 if arm.startswith("cbsn") else 3
+    kind = 0 if arm == "kv" else 1 if not is_engine(arm) else 3 if arm.startswith("tc") else 2
     return kind, arm
 
 
@@ -151,7 +155,7 @@ def main() -> None:
                 tail = (f"{pct(w, .5):6.0f}/{pct(w, .9):4.0f}/{max(w, default=0):6.0f} "
                         f"{s.get('task_forced', '?'):>6} {s.get('reactivated', '?'):>5} "
                         f"{g['active_held'] if g['active_held'] is not None else '?':>5}")
-            if "cbsn" in key[0]:
+            if is_engine(key[0]):
                 h = r["engine"] = engine_health(a.root, run)
                 share = f"{h['skipped'] / h['regulated']:.0%}" if h["regulated"] else "-"
                 err = "-" if h["pred_err"] is None else f"{h['pred_err']:.0%}"
@@ -207,7 +211,7 @@ def main() -> None:
 
     if a.rules == "taskcap":
         print("\n### rule B1-B6 (TASK_ADMISSION_PREREG.md)")
-        for arm in [x for x in arms if "cbsn" not in x]:
+        for arm in [x for x in arms if not is_engine(x)]:
             checks = defaultdict(list)
             for n in loads:
                 if (m := summary.get((arm, n))) is None:
@@ -229,8 +233,8 @@ def main() -> None:
         return
 
     print("\n### rule E1-E6, C1-C2 (ENGINE_VS_TASKCAP_PREREG.md)")
-    tcs = [x for x in arms if x.startswith("tc") and "cbsn" not in x]
-    for arm in [x for x in arms if x.startswith("cbsn")]:
+    tcs = [x for x in arms if x.startswith("tc") and not is_engine(x)]
+    for arm in [x for x in arms if is_engine(x) and not x.startswith("tc")]:
         checks = defaultdict(list)
         for n in loads:
             if (m := summary.get((arm, n))) is None:
